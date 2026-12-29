@@ -132,6 +132,39 @@ func TestAffinityStore_PutExtendsTTL(t *testing.T) {
 	}
 }
 
+func TestAffinityStore_PutSweepsExpiredPins(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := NewAffinityStore(func() time.Time { return now })
+
+	// Conversations that end and never look their key up again.
+	s.Put("done-1", "peer-A", 10*time.Minute)
+	s.Put("done-2", "peer-B", 10*time.Minute)
+	now = now.Add(5 * time.Minute)
+	s.Put("active", "peer-A", 10*time.Minute)
+
+	now = now.Add(6 * time.Minute)
+	s.Put("new", "peer-B", 10*time.Minute)
+
+	// Inspect the map directly: Size and Get evict on their own.
+	assert.Len(t, s.m, 2)
+	assert.Contains(t, s.m, "active")
+	assert.Contains(t, s.m, "new")
+}
+
+func TestAffinityStore_PutSweepIsRateLimited(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := NewAffinityStore(func() time.Time { return now })
+
+	s.Put("short", "peer-A", time.Second) // first Put sweeps the empty map
+	now = now.Add(affinitySweepInterval / 2)
+	s.Put("a", "peer-A", time.Hour)
+	assert.Contains(t, s.m, "short", "no second sweep within the interval")
+
+	now = now.Add(affinitySweepInterval / 2)
+	s.Put("b", "peer-A", time.Hour)
+	assert.NotContains(t, s.m, "short")
+}
+
 // ---------------------------------------------------------------------------
 // selectAffinityPeer — the per-attempt selection gate
 // ---------------------------------------------------------------------------

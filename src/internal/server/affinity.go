@@ -23,6 +23,9 @@ const affinityHeader = "X-Session-Affinity"
 // bloat the routing map. Matches the api.opentela.ai session-id cap.
 const affinityMax = 128
 
+// affinitySweepInterval is the minimum time between sweeps of expired pins.
+const affinitySweepInterval = time.Minute
+
 type affinityEntry struct {
 	peer      string
 	expiresAt time.Time
@@ -40,9 +43,10 @@ type affinityEntry struct {
 // excluded by a retry is simply skipped — the head falls back to its normal
 // load-balancing policy and the next successful forward re-pins.
 type AffinityStore struct {
-	mu  sync.RWMutex
-	now func() time.Time
-	m   map[string]affinityEntry
+	mu        sync.RWMutex
+	now       func() time.Time
+	m         map[string]affinityEntry
+	nextSweep time.Time // guarded by mu
 }
 
 // NewAffinityStore returns an in-memory affinity map. now is injected for
@@ -82,13 +86,32 @@ func (s *AffinityStore) Get(key string) (peer string, ok bool) {
 
 // Put records (or refreshes) the pin for key with the given TTL. A no-op for
 // an empty key/peer or non-positive TTL.
+//
+// Get only evicts the key it looks up, so the pin of a finished conversation
+// would otherwise stay in the map forever. Put therefore also sweeps expired
+// pins, at most once per affinitySweepInterval.
 func (s *AffinityStore) Put(key, peer string, ttl time.Duration) {
 	if key == "" || peer == "" || ttl <= 0 {
 		return
 	}
 	s.mu.Lock()
-	s.m[key] = affinityEntry{peer: peer, expiresAt: s.now().Add(ttl)}
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if !now.Before(s.nextSweep) {
+		s.evictExpiredLocked(now)
+		s.nextSweep = now.Add(affinitySweepInterval)
+	}
+	s.m[key] = affinityEntry{peer: peer, expiresAt: now.Add(ttl)}
+}
+
+// evictExpiredLocked removes every expired pin. The caller must hold mu for
+// writing.
+func (s *AffinityStore) evictExpiredLocked(now time.Time) {
+	for k, e := range s.m {
+		if now.After(e.expiresAt) {
+			delete(s.m, k)
+		}
+	}
 }
 
 // Size returns the number of non-expired pins, evicting expired entries
@@ -96,12 +119,7 @@ func (s *AffinityStore) Put(key, peer string, ttl time.Duration) {
 func (s *AffinityStore) Size() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
-	for k, e := range s.m {
-		if now.After(e.expiresAt) {
-			delete(s.m, k)
-		}
-	}
+	s.evictExpiredLocked(s.now())
 	return len(s.m)
 }
 
